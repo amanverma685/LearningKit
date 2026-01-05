@@ -1,0 +1,301 @@
+import type { FlowEdge, FlowNode, FlowStep, NodeId, Protocol, StepId } from './types'
+
+export const PROTOCOL_COLORS: Record<Protocol, string> = {
+  DNS: '#3B82F6',
+  TCP: '#F97316',
+  TLS: '#22C55E',
+  HTTP: '#A855F7',
+}
+
+export const FLOW_NODES: FlowNode[] = [
+  { id: 'browser', label: 'Browser', subtitle: 'User + URL bar', x: 140, y: 150, group: 'client' },
+  { id: 'os', label: 'OS / Cache', subtitle: 'DNS + HSTS', x: 140, y: 310, group: 'client' },
+
+  { id: 'resolver', label: 'Resolver', subtitle: 'ISP / Public', x: 420, y: 240, group: 'dns' },
+  { id: 'root', label: 'Root DNS', subtitle: '.', x: 650, y: 140, group: 'dns' },
+  { id: 'tld', label: 'TLD DNS', subtitle: '.com', x: 650, y: 240, group: 'dns' },
+  { id: 'auth', label: 'Authoritative', subtitle: 'google.com', x: 650, y: 340, group: 'dns' },
+
+  { id: 'edge', label: 'Google Edge', subtitle: 'Anycast POP', x: 900, y: 240, group: 'edge' },
+  { id: 'lb', label: 'Load Balancer', subtitle: 'L4/L7', x: 1120, y: 170, group: 'server' },
+  { id: 'waf', label: 'WAF / DDoS', subtitle: 'Security', x: 1120, y: 270, group: 'server' },
+  { id: 'web', label: 'Web Server', subtitle: 'Static + proxy', x: 1320, y: 170, group: 'server' },
+  { id: 'app', label: 'App Server', subtitle: 'Business logic', x: 1320, y: 270, group: 'server' },
+
+  { id: 'cache', label: 'Cache', subtitle: 'CDN/Redis', x: 1320, y: 390, group: 'data' },
+  { id: 'dbPrimary', label: 'DB Primary', subtitle: 'Writes', x: 1120, y: 390, group: 'data' },
+  { id: 'dbReplica', label: 'DB Replica', subtitle: 'Reads', x: 1120, y: 490, group: 'data' },
+
+  { id: 'render', label: 'Renderer', subtitle: 'DOM/CSSOM', x: 140, y: 470, group: 'browser' },
+]
+
+export const FLOW_EDGES: FlowEdge[] = [
+  { id: 'browser_os', from: 'browser', to: 'os', protocol: 'DNS' },
+  { id: 'os_resolver', from: 'os', to: 'resolver', protocol: 'DNS' },
+  { id: 'resolver_root', from: 'resolver', to: 'root', protocol: 'DNS' },
+  { id: 'root_tld', from: 'root', to: 'tld', protocol: 'DNS' },
+  { id: 'tld_auth', from: 'tld', to: 'auth', protocol: 'DNS' },
+  { id: 'resolver_browser', from: 'resolver', to: 'browser', protocol: 'DNS' },
+
+  { id: 'browser_edge', from: 'browser', to: 'edge', protocol: 'TCP' },
+  { id: 'edge_lb', from: 'edge', to: 'lb', protocol: 'TCP' },
+  { id: 'lb_waf', from: 'lb', to: 'waf', protocol: 'TCP' },
+  { id: 'waf_web', from: 'waf', to: 'web', protocol: 'HTTP' },
+  { id: 'web_app', from: 'web', to: 'app', protocol: 'HTTP' },
+  { id: 'app_cache', from: 'app', to: 'cache', protocol: 'HTTP' },
+  { id: 'cache_db', from: 'cache', to: 'dbPrimary', protocol: 'HTTP' },
+  { id: 'db_primary_replica', from: 'dbPrimary', to: 'dbReplica', protocol: 'HTTP' },
+
+  // Return path (simplified)
+  { id: 'web_browser', from: 'web', to: 'browser', protocol: 'HTTP' },
+  { id: 'browser_render', from: 'browser', to: 'render', protocol: 'HTTP' },
+]
+
+const baseNextByNode: FlowStep['recommendedNextByNode'] = {
+  browser: 'user_action',
+  os: 'dns',
+  resolver: 'dns',
+  root: 'dns',
+  tld: 'dns',
+  auth: 'dns',
+  edge: 'tcp',
+  lb: 'load_balancer',
+  waf: 'security',
+  web: 'web_server',
+  app: 'app_server',
+  cache: 'database',
+  dbPrimary: 'database',
+  dbReplica: 'database',
+  render: 'rendering',
+}
+
+// When the user wants to "start from a node", this is the best first step for that node.
+export const START_STEP_BY_NODE = baseNextByNode as Record<NodeId, StepId>
+
+export const STEPS: FlowStep[] = [
+  {
+    id: 'user_action',
+    title: 'User Action (Browser)',
+    summary: 'You type “www.google.com” and press Enter. The browser decides what it needs before any network call.',
+    what: [
+      'Parse the URL, normalize scheme (often upgrade to HTTPS).',
+      'Check HSTS policy, service worker (if any), and caches.',
+      'Prepare to resolve the hostname to IP (DNS).',
+    ],
+    why: [
+      'Avoid unnecessary network work when cached or already known.',
+      'Ensure HTTPS is used (HSTS / modern defaults).',
+    ],
+    data: {
+      http: {
+        request:
+          'GET / HTTP/1.1\nHost: www.google.com\nUser-Agent: <browser>\nAccept: text/html\nAccept-Encoding: br, gzip\n',
+        response: '—',
+      },
+    },
+    latencyMs: { min: 0, max: 5 },
+    durationMs: 1400,
+    protocols: [],
+    activeNodes: ['browser', 'os'],
+    activeEdges: ['browser_os'],
+    recommendedNextByNode: { ...baseNextByNode, browser: 'user_action', os: 'dns' },
+  },
+  {
+    id: 'dns',
+    title: 'DNS Resolution',
+    summary: 'Turn “www.google.com” into IP addresses via caches and the DNS hierarchy.',
+    what: [
+      'Browser/OS checks DNS caches first.',
+      'Recursive resolver queries Root → TLD → Authoritative if cache miss.',
+      'Return A/AAAA records (often multiple IPs due to anycast/geo/load).',
+    ],
+    why: ['Names are stable for humans; IPs can change behind the scenes.', 'Caching reduces latency and load.'],
+    data: {
+      dns: {
+        query: 'QNAME=www.google.com, QTYPE=A\n→ Recursive Resolver',
+        response:
+          'A records (example)\nwww.google.com.  300  IN  A  142.250.72.196\n(Actual IPs vary by location/anycast.)',
+        notes: 'TTL controls how long caches may reuse the answer.',
+      },
+    },
+    latencyMs: { min: 8, max: 60 },
+    durationMs: 2400,
+    protocols: ['DNS'],
+    activeNodes: ['browser', 'os', 'resolver', 'root', 'tld', 'auth'],
+    activeEdges: ['browser_os', 'os_resolver', 'resolver_root', 'root_tld', 'tld_auth', 'resolver_browser'],
+    recommendedNextByNode: { ...baseNextByNode, resolver: 'dns', browser: 'dns' },
+  },
+  {
+    id: 'tcp',
+    title: 'TCP Handshake',
+    summary: 'Establish a reliable connection to the destination IP on port 443.',
+    what: ['SYN → SYN-ACK → ACK.', 'Negotiate initial sequence numbers and establish connection state.'],
+    why: ['TCP provides reliable, ordered delivery for higher-level protocols.'],
+    data: {},
+    latencyMs: { min: 10, max: 80 },
+    durationMs: 2000,
+    protocols: ['TCP'],
+    activeNodes: ['browser', 'edge', 'lb'],
+    activeEdges: ['browser_edge', 'edge_lb'],
+    recommendedNextByNode: { ...baseNextByNode, edge: 'tcp', lb: 'load_balancer' },
+  },
+  {
+    id: 'tls',
+    title: 'TLS / SSL Handshake',
+    summary: 'Create an encrypted channel and verify the server’s identity with certificates.',
+    what: ['ClientHello/ServerHello.', 'Certificate chain verification.', 'Key agreement → encrypted session keys.'],
+    why: ['Confidentiality + integrity + authenticity (HTTPS trust model).'],
+    data: {
+      tls: {
+        summary:
+          'TLS (often 1.3) negotiates cipher suite + keys.\nServer proves identity via certificate chain trusted by your OS/browser.',
+      },
+    },
+    latencyMs: { min: 20, max: 120 },
+    durationMs: 2200,
+    protocols: ['TLS'],
+    activeNodes: ['browser', 'edge', 'lb'],
+    activeEdges: ['browser_edge', 'edge_lb'],
+    recommendedNextByNode: { ...baseNextByNode, edge: 'load_balancer' },
+  },
+  {
+    id: 'http_request',
+    title: 'HTTP Request',
+    summary: 'Send the HTTPS request (e.g., GET /) with headers (Host, UA, cookies, etc.).',
+    what: ['Create request line + headers.', 'Send over the established TLS channel.'],
+    why: ['HTTP defines the semantics of “request a resource” over a transport.'],
+    data: {
+      http: {
+        request:
+          'GET / HTTP/2\n:authority: www.google.com\n:user-agent: <browser>\naccept: text/html\naccept-encoding: br,gzip\ncookie: <optional>\n',
+        response: '—',
+      },
+    },
+    latencyMs: { min: 5, max: 40 },
+    durationMs: 1600,
+    protocols: ['HTTP', 'TLS', 'TCP'],
+    activeNodes: ['browser', 'edge', 'lb', 'waf', 'web'],
+    activeEdges: ['browser_edge', 'edge_lb', 'lb_waf', 'waf_web'],
+    recommendedNextByNode: { ...baseNextByNode, web: 'web_server' },
+  },
+  {
+    id: 'load_balancer',
+    title: 'Load Balancer',
+    summary: 'Distribute incoming traffic across healthy servers for scale and high availability.',
+    what: ['Select a healthy backend target.', 'Optionally terminate TLS / apply routing rules.'],
+    why: ['Avoid single points of failure; scale horizontally.'],
+    data: {},
+    latencyMs: { min: 1, max: 8 },
+    durationMs: 1400,
+    protocols: ['TCP', 'TLS', 'HTTP'],
+    activeNodes: ['edge', 'lb', 'waf'],
+    activeEdges: ['edge_lb', 'lb_waf'],
+    recommendedNextByNode: { ...baseNextByNode, waf: 'security' },
+  },
+  {
+    id: 'security',
+    title: 'Firewall & Security Layer',
+    summary: 'Filter and protect: WAF rules, bot detection, DDoS mitigation, rate limiting.',
+    what: ['Inspect request patterns.', 'Block or challenge suspicious traffic.', 'Pass valid requests through.'],
+    why: ['Protect availability and prevent common web exploits.'],
+    data: {},
+    latencyMs: { min: 1, max: 15 },
+    durationMs: 1500,
+    protocols: ['HTTP'],
+    activeNodes: ['lb', 'waf', 'web'],
+    activeEdges: ['lb_waf', 'waf_web'],
+    recommendedNextByNode: { ...baseNextByNode, web: 'web_server' },
+  },
+  {
+    id: 'web_server',
+    title: 'Web Server',
+    summary: 'Serve static assets directly and proxy dynamic requests to the app layer.',
+    what: ['Handle static files + caching headers.', 'Reverse proxy to application server for dynamic paths.'],
+    why: ['Efficiently handle high concurrency and static content delivery.'],
+    data: {},
+    latencyMs: { min: 1, max: 12 },
+    durationMs: 1500,
+    protocols: ['HTTP'],
+    activeNodes: ['waf', 'web', 'app'],
+    activeEdges: ['waf_web', 'web_app'],
+    recommendedNextByNode: { ...baseNextByNode, app: 'app_server' },
+  },
+  {
+    id: 'app_server',
+    title: 'Application Server',
+    summary: 'Execute business logic, authentication, and orchestration for the request.',
+    what: ['Route request to handler.', 'Run logic, call downstream services as needed.'],
+    why: ['Dynamic behavior lives here (not in static web serving).'],
+    data: {},
+    latencyMs: { min: 2, max: 40 },
+    durationMs: 1700,
+    protocols: ['HTTP'],
+    activeNodes: ['web', 'app', 'cache'],
+    activeEdges: ['web_app', 'app_cache'],
+    recommendedNextByNode: { ...baseNextByNode, cache: 'database' },
+  },
+  {
+    id: 'database',
+    title: 'Database Interaction',
+    summary: 'Read/write data via cache and database (often primary + replicas).',
+    what: ['Cache hit returns fast; cache miss triggers DB query.', 'Replicas can serve reads; primary handles writes.'],
+    why: ['Caches reduce latency; replicas improve read scalability.'],
+    data: {},
+    latencyMs: { min: 3, max: 90 },
+    durationMs: 1900,
+    protocols: ['HTTP'],
+    activeNodes: ['app', 'cache', 'dbPrimary', 'dbReplica'],
+    activeEdges: ['app_cache', 'cache_db', 'db_primary_replica'],
+    recommendedNextByNode: { ...baseNextByNode, web: 'response' },
+  },
+  {
+    id: 'response',
+    title: 'Response Formation',
+    summary: 'Server returns status + headers + body (often compressed) back to the client.',
+    what: ['Assemble HTML/CSS/JS references and payload.', 'Compress (gzip/brotli) and add caching headers.'],
+    why: ['Define what the browser should render and how it may cache.'],
+    data: {
+      http: {
+        request: '—',
+        response:
+          'HTTP/2 200\ncontent-type: text/html; charset=UTF-8\ncontent-encoding: br\ncache-control: private, max-age=0\n',
+      },
+    },
+    latencyMs: { min: 1, max: 15 },
+    durationMs: 1600,
+    protocols: ['HTTP'],
+    activeNodes: ['web', 'browser'],
+    activeEdges: ['web_browser'],
+    recommendedNextByNode: { ...baseNextByNode, browser: 'return_path' },
+  },
+  {
+    id: 'return_path',
+    title: 'Data Travels Back to Browser',
+    summary: 'Packets flow back; TCP guarantees ordering and retransmits if necessary.',
+    what: ['Data segments are reassembled.', 'Loss triggers retransmission (conceptually).'],
+    why: ['You need correct, ordered bytes to parse HTML/JS safely.'],
+    data: {},
+    latencyMs: { min: 5, max: 70 },
+    durationMs: 1700,
+    protocols: ['TCP', 'TLS', 'HTTP'],
+    activeNodes: ['web', 'edge', 'browser'],
+    activeEdges: ['web_browser', 'edge_lb', 'browser_edge'],
+    recommendedNextByNode: { ...baseNextByNode, render: 'rendering' },
+  },
+  {
+    id: 'rendering',
+    title: 'Browser Rendering',
+    summary: 'HTML → DOM, CSS → CSSOM, then layout/paint/composite; JS can fetch more resources.',
+    what: ['Parse HTML to build DOM.', 'Build CSSOM, render tree, layout, paint, composite.', 'Execute JS (may trigger more network).'],
+    why: ['This is how bytes become pixels.'],
+    data: {},
+    latencyMs: { min: 10, max: 250 },
+    durationMs: 2200,
+    protocols: [],
+    activeNodes: ['browser', 'render'],
+    activeEdges: ['browser_render'],
+    recommendedNextByNode: { ...baseNextByNode, browser: 'rendering', render: 'rendering' },
+  },
+]
+
+
